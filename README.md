@@ -304,6 +304,10 @@ sheets.New(func(cfg *sheets.Config) {
   - The bundled `Google` facade that makes any Google service: use Google's Go clients with the same credentials.
   - Mockery expectations on the facade (`Sheets::shouldReceive`): use `sheetstest`.
 
+## Contributing
+
+Contributions are welcome, from bug reports to the features of the Laravel package that aren't ported yet. If you use the package and miss something, open an issue or send a pull request. [CONTRIBUTING.md](CONTRIBUTING.md) explains how to run the checks.
+
 ## License
 
 MIT. See [LICENSE.md](LICENSE.md).
