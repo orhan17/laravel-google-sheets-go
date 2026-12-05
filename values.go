@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
+	"regexp"
+	"strconv"
 	"strings"
 
 	sheetsapi "google.golang.org/api/sheets/v4"
@@ -44,8 +47,15 @@ func (c *Client) All(ctx context.Context) ([][]any, error) {
 }
 
 // First returns the first row of the selected range, such as the header.
+// It reads only that row: the sheet's first row for a whole sheet, or A3:C3
+// for A3:C. A range it can't narrow, such as a named range, one without a
+// sheet, or one read by Columns, is read whole.
 func (c *Client) First(ctx context.Context) ([]any, error) {
-	values, err := c.All(ctx)
+	read := c
+	if a1, ok := c.firstRow(); ok {
+		read = c.Range(a1)
+	}
+	values, err := read.All(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -54,6 +64,71 @@ func (c *Client) First(ctx context.Context) ([]any, error) {
 	}
 
 	return values[0], nil
+}
+
+// cellsPattern matches the cells of a plain A1 range: a cell, a range of
+// cells, of columns or of rows, or a range from a cell to a column, such as
+// "A3:C".
+var cellsPattern = regexp.MustCompile(`^([A-Za-z]{1,3})?([0-9]+)?(?::([A-Za-z]{1,3})?([0-9]+)?)?$`)
+
+// firstRow returns the range of the selected range's first row, and false
+// when it can't tell which that is.
+func (c *Client) firstRow() (string, bool) {
+	if c == nil || (c.majorDimension != "" && c.majorDimension != Rows) {
+		return "", false
+	}
+	if strings.TrimSpace(c.a1) == "" {
+		if c.sheet == "" {
+			return "", false
+		}
+
+		return quote(c.sheet) + "!1:1", true
+	}
+
+	// Without a sheet, the range may be a sheet's or a named range's name.
+	a1 := c.Ranges()
+	bang := strings.LastIndex(a1, "!")
+	if bang < 0 {
+		return "", false
+	}
+	sheet, cells := a1[:bang+1], strings.ReplaceAll(a1[bang+1:], "$", "")
+	m := cellsPattern.FindStringSubmatch(cells)
+	if m == nil {
+		return "", false
+	}
+	column1, row1, column2, row2 := m[1], m[2], m[3], m[4]
+	switch {
+	case !strings.Contains(cells, ":"):
+		// A cell is a row already.
+		return "", false
+	case column1 != "" && row1 != "" && column2 != "" && row2 != "":
+		// A1:C9, and C9:A1, which Google reads as A1:C9.
+		row := min(number(row1), number(row2))
+		return fmt.Sprintf("%s%s%d:%s%d", sheet, column1, row, column2, row), true
+	case column1 != "" && row1 != "" && column2 != "" && row2 == "":
+		// A3:C, from row 3 down.
+		return sheet + column1 + row1 + ":" + column2 + row1, true
+	case column1 != "" && row1 == "" && column2 != "" && row2 == "":
+		// A:C, whole columns.
+		return sheet + column1 + "1:" + column2 + "1", true
+	case column1 == "" && row1 != "" && column2 == "" && row2 != "":
+		// 3:5, whole rows.
+		row := min(number(row1), number(row2))
+		return fmt.Sprintf("%s%d:%d", sheet, row, row), true
+	}
+
+	return "", false
+}
+
+// number parses a row number that cellsPattern matched.
+func number(digits string) int {
+	n, err := strconv.Atoi(digits)
+	if err != nil {
+		// Too many digits for an int: Google refuses such a range anyway.
+		return math.MaxInt
+	}
+
+	return n
 }
 
 // Records returns the rows after the first, keyed by the first row's
@@ -150,9 +225,9 @@ func (c *Client) Append(ctx context.Context, values [][]any) (*sheetsapi.AppendV
 }
 
 // AppendRecords appends records as rows, putting each value in the column
-// whose header, in the first row of the selected range, is its key. Keys
-// that no header names are left out, and a header without a key or with a
-// nil value gets "".
+// whose header, in the first row of the selected range, is its key. It reads
+// only the header row, as First does. Keys that no header names are left
+// out, and a header without a key or with a nil value gets "".
 func (c *Client) AppendRecords(ctx context.Context, records []map[string]any) (*sheetsapi.AppendValuesResponse, error) {
 	header, err := c.First(ctx)
 	if err != nil {
@@ -199,13 +274,19 @@ func (c *Client) Clear(ctx context.Context) (*sheetsapi.ClearValuesResponse, err
 	return res, nil
 }
 
-// text is a cell's value as text, "" for nil.
+// text is a cell's value as text, "" for nil. Numbers are written in full,
+// never in exponent form, since UnformattedValue returns them as float64:
+// 1234567 is "1234567", not "1.234567e+06".
 func text(value any) string {
-	if value == nil {
+	switch v := value.(type) {
+	case nil:
 		return ""
-	}
-	if s, ok := value.(string); ok {
-		return s
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	case float32:
+		return strconv.FormatFloat(float64(v), 'f', -1, 32)
 	}
 
 	return fmt.Sprint(value)

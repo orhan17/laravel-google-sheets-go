@@ -49,6 +49,8 @@ type File struct {
 	ID       string
 	Name     string
 	MimeType string
+	// Trashed is true for a file in Drive's trash.
+	Trashed bool
 }
 
 // Request is a request the fake received.
@@ -85,10 +87,11 @@ type failure struct {
 }
 
 type spreadsheet struct {
-	id     string
-	title  string
-	sheets []*sheet
-	nextID int64
+	id      string
+	title   string
+	sheets  []*sheet
+	nextID  int64
+	trashed bool
 }
 
 type sheet struct {
@@ -153,6 +156,24 @@ func (f *Fake) AddFile(file File) *Fake {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.files = append(f.files, file)
+
+	return f
+}
+
+// Trash moves the spreadsheet or file with id to Drive's trash. As in
+// Drive, a listing still finds it unless its query says trashed = false, and
+// the Sheets API still opens it.
+func (f *Fake) Trash(id string) *Fake {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if s := f.find(id); s != nil {
+		s.trashed = true
+	}
+	for i := range f.files {
+		if f.files[i].ID == id {
+			f.files[i].Trashed = true
+		}
+	}
 
 	return f
 }
@@ -740,7 +761,7 @@ func (f *Fake) listFiles(query url.Values) (any, *apiError) {
 
 	all := make([]File, 0, len(f.spreadsheets)+len(f.files))
 	for _, s := range f.spreadsheets {
-		all = append(all, File{ID: s.id, Name: s.title, MimeType: "application/vnd.google-apps.spreadsheet"})
+		all = append(all, File{ID: s.id, Name: s.title, MimeType: "application/vnd.google-apps.spreadsheet", Trashed: s.trashed})
 	}
 	all = append(all, f.files...)
 
@@ -755,7 +776,7 @@ func (f *Fake) listFiles(query url.Values) (any, *apiError) {
 			case "mimeType":
 				got = file.MimeType
 			case "trashed":
-				got = "false"
+				got = strconv.FormatBool(file.Trashed)
 			default:
 				return nil, errorf(400, "Invalid Value")
 			}

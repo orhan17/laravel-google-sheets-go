@@ -126,7 +126,10 @@ func (c *Client) Spreadsheet(id string) *Client {
 	return clone
 }
 
-// Sheet selects the sheet with title.
+// Sheet selects the sheet with title. The title is taken as it is and
+// quoted for A1 notation, so "'Notes" is the sheet whose title starts with
+// an apostrophe, and "Other!A1" a sheet with that odd title, never a range:
+// pass A1 text to Range instead.
 func (c *Client) Sheet(title string) *Client {
 	clone := c.clone()
 	clone.sheet = title
@@ -231,11 +234,13 @@ func (c *Client) Ranges() string {
 	return quote(c.sheet) + "!" + c.a1
 }
 
-// quote quotes a sheet's title for A1 notation, so titles with spaces or
-// that look like cells, such as "A1", work.
+// quote quotes a sheet's title for A1 notation, so titles with spaces, with
+// quotes, or that look like cells, such as "A1", work. A title is always
+// quoted, even one that starts with a quote, so it never carries A1 text of
+// its own.
 func quote(title string) string {
-	if title == "" || strings.HasPrefix(title, "'") {
-		return title
+	if title == "" {
+		return ""
 	}
 
 	return "'" + strings.ReplaceAll(title, "'", "''") + "'"
@@ -337,7 +342,7 @@ func (c *Client) fail(ctx context.Context, op string, err error) error {
 		return redact(err, c.user.known()...)
 	}
 
-	return redact(err, From(ctx).Config().DeveloperKey)
+	return redact(err, string(From(ctx).Config().DeveloperKey))
 }
 
 func orDefault(value, fallback string) string {

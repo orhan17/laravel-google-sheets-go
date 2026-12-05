@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/oauth2"
 
@@ -46,8 +47,12 @@ func For(user TokenOwner) *Client {
 
 // WithToken returns a client that acts as the user token belongs to. When the
 // access token has expired and the token has a refresh token, the client
-// refreshes it with GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET. Token returns
-// the refreshed token, so you can store it.
+// refreshes it with GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET, and a token
+// with a refresh token but no ExpiresAt is refreshed on first use. Without
+// that OAuth client, an expired token with a refresh token is an error
+// rather than being sent. A refresh gives up after 10 seconds, whatever the
+// request's deadline. Token returns the refreshed token, so you can store
+// it.
 func WithToken(token social.Token) *Client {
 	if token.Access == "" && token.Refresh == "" {
 		return &Client{err: ErrNoToken}
@@ -92,16 +97,23 @@ func (u *user) servicesFor(ctx context.Context) (*services, *recording, error) {
 	case u.token.Refresh != "" && cfg.ClientID != "" && cfg.ClientSecret != "":
 		oauth := &oauth2.Config{
 			ClientID:     cfg.ClientID,
-			ClientSecret: cfg.ClientSecret,
+			ClientSecret: string(cfg.ClientSecret),
 			Endpoint:     oauth2.Endpoint{TokenURL: tokenURL, AuthStyle: oauth2.AuthStyleInParams},
 		}
-		// The source outlives the request, so it refreshes without the
-		// request's context.
-		source = oauth.TokenSource(context.Background(), token)
+		// oauth2 never refreshes a token without an expiry, so a token
+		// whose age is unknown, such as one converted from the PHP
+		// package without its expires_in, is refreshed on first use.
+		if token.Expiry.IsZero() {
+			token.Expiry = time.Unix(1, 0)
+		}
+		// The source outlives the request, so it refreshes with its own
+		// HTTP client, bounded by a timeout, instead of the request's
+		// context.
+		source = oauth.TokenSource(context.WithValue(context.Background(), oauth2.HTTPClient, refreshClient()), token)
 	case u.token.Access != "":
-		source = oauth2.StaticTokenSource(token)
+		source = &static{token: token}
 	default:
-		return nil, nil, errors.New("sheets: the user's token has only a refresh token: set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to refresh it")
+		return nil, nil, errNoOAuthClient("has only a refresh token")
 	}
 
 	recording := &recording{source: source, scopes: u.token.Scopes}
@@ -113,6 +125,36 @@ func (u *user) servicesFor(ctx context.Context) (*services, *recording, error) {
 	u.services, u.source = made, recording
 
 	return made, recording, nil
+}
+
+// refreshTimeout bounds each refresh of a user's token.
+var refreshTimeout = 10 * time.Second
+
+// refreshClient is the HTTP client that refreshes users' tokens. The
+// request's deadline doesn't bound a refresh, since the clients chained
+// from one token share it, so the client's timeout does.
+func refreshClient() *http.Client {
+	return &http.Client{Transport: http.DefaultTransport, Timeout: refreshTimeout}
+}
+
+func errNoOAuthClient(problem string) error {
+	return errors.New("sheets: the user's token " + problem + ": set GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET to refresh it")
+}
+
+// static is the token source of a token that can't be refreshed. A token
+// with a refresh token is one the application meant to refresh, so once it
+// has expired, static returns an error instead of sending a stale token.
+type static struct {
+	token *oauth2.Token
+}
+
+func (s *static) Token() (*oauth2.Token, error) {
+	if s.token.RefreshToken != "" && !s.token.Expiry.IsZero() && time.Now().After(s.token.Expiry) {
+		return nil, errNoOAuthClient("has expired")
+	}
+	token := *s.token
+
+	return &token, nil
 }
 
 // known returns the tokens the user's client has used.

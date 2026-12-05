@@ -406,7 +406,7 @@ func TestSpreadsheetByTitleSelectsIt(t *testing.T) {
 	equal(t, values, [][]any{{"hi"}})
 
 	fake.AssertSent(func(req sheetstest.Request) bool {
-		return req.Query.Get("q") == `mimeType = 'application/vnd.google-apps.spreadsheet' and name = 'Bob\'s \\ book'`
+		return req.Query.Get("q") == `mimeType = 'application/vnd.google-apps.spreadsheet' and trashed = false and name = 'Bob\'s \\ book'`
 	})
 
 	if _, err := sheets.SpreadsheetByTitle(ctx, "Nothing"); !errors.Is(err, sheets.ErrSpreadsheetNotFound) {

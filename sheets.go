@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -41,26 +42,31 @@ var DefaultScopes = []string{sheetsapi.SpreadsheetsScope, drive.DriveMetadataRea
 type Config struct {
 	// ServiceAccount makes the default client authenticate as a service
 	// account: with Credentials when they are set, otherwise with
-	// Application Default Credentials. GOOGLE_SERVICE_ENABLED sets it, and
-	// it is on when Credentials are set.
+	// Application Default Credentials. GOOGLE_SERVICE_ENABLED sets it.
+	// Unless that variable or a configure function sets it, it is on when
+	// Credentials are set, by the environment or by a configure function.
 	ServiceAccount bool
 	// Credentials are a service account key, or an authorized_user file
 	// from gcloud: the path of the JSON file, relative to the application's
 	// root, or the JSON itself. GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION sets
 	// them.
-	Credentials string
+	Credentials Secret
 	// Subject is the user a service account acts as, with domain-wide
-	// delegation.
+	// delegation. Only a service account key can act as a user: in
+	// Credentials, or, with Application Default Credentials, in the file
+	// GOOGLE_APPLICATION_CREDENTIALS names. With any other credentials,
+	// such as an authorized_user file or the metadata server, a Subject is
+	// an error rather than being ignored.
 	Subject string
 	// DeveloperKey is an API key for public spreadsheets. The default
 	// client uses it when the service account is off. GOOGLE_DEVELOPER_KEY
 	// sets it.
-	DeveloperKey string
+	DeveloperKey Secret
 	// ClientID and ClientSecret are the OAuth client that refreshes users'
 	// expired tokens. GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET set them, as
 	// they do for social login.
 	ClientID     string
-	ClientSecret string
+	ClientSecret Secret
 	// Scopes are what the service account and Application Default
 	// Credentials ask for. GOOGLE_SHEETS_SCOPES sets them, separated by
 	// commas, and they default to DefaultScopes.
@@ -80,7 +86,7 @@ type Config struct {
 // String formats c with its secrets redacted.
 func (c Config) String() string {
 	return fmt.Sprintf("{ServiceAccount:%t Credentials:%s Subject:%s DeveloperKey:%s ClientID:%s ClientSecret:%s Scopes:%v ApplicationName:%s}",
-		c.ServiceAccount, redacted(c.Credentials), c.Subject, redacted(c.DeveloperKey), c.ClientID, redacted(c.ClientSecret), c.Scopes, c.ApplicationName)
+		c.ServiceAccount, c.Credentials.quoted(), c.Subject, c.DeveloperKey.quoted(), c.ClientID, c.ClientSecret.quoted(), c.Scopes, c.ApplicationName)
 }
 
 // GoString formats c for %#v with its secrets redacted.
@@ -88,12 +94,37 @@ func (c Config) GoString() string {
 	return "sheets.Config" + c.String()
 }
 
-func redacted(secret string) string {
-	if secret == "" {
-		return `""`
+// Secret is a credential, such as a key or a client secret. It prints as
+// "[redacted]" with fmt, in slog records and when encoded as JSON or text,
+// so a Config can be logged without leaking it. Convert it with string(s)
+// to use the value.
+type Secret string
+
+// String returns "[redacted]" for a set secret and "" for an empty one.
+func (s Secret) String() string {
+	if s == "" {
+		return ""
 	}
 
 	return "[redacted]"
+}
+
+// GoString keeps %#v from printing the secret.
+func (s Secret) GoString() string { return `sheets.Secret("` + s.String() + `")` }
+
+// LogValue keeps slog from printing the secret.
+func (s Secret) LogValue() slog.Value { return slog.StringValue(s.String()) }
+
+// MarshalText keeps JSON and other encoders from writing the secret.
+func (s Secret) MarshalText() ([]byte, error) { return []byte(s.String()), nil }
+
+// quoted is the secret as Config.String shows it.
+func (s Secret) quoted() string {
+	if s == "" {
+		return `""`
+	}
+
+	return s.String()
 }
 
 // Sheets is the package. Install it with laravel.Options.Packages.
@@ -127,20 +158,28 @@ func New(configure ...func(cfg *Config)) *Sheets {
 func (s *Sheets) Register(app *laravel.Registrar) error {
 	env := app.Env()
 	cfg := Config{
-		Credentials:     env.String("GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION", ""),
-		DeveloperKey:    env.String("GOOGLE_DEVELOPER_KEY", ""),
+		Credentials:     Secret(env.String("GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION", "")),
+		DeveloperKey:    Secret(env.String("GOOGLE_DEVELOPER_KEY", "")),
 		Scopes:          env.List("GOOGLE_SHEETS_SCOPES"),
 		ApplicationName: env.String("GOOGLE_APPLICATION_NAME", ""),
 	}
+	_, switched := env.Lookup("GOOGLE_SERVICE_ENABLED")
 	cfg.ServiceAccount = env.Bool("GOOGLE_SERVICE_ENABLED", cfg.Credentials != "")
 	if google := app.Config().Social.Google; google != nil {
-		cfg.ClientID, cfg.ClientSecret = google.ClientID, google.ClientSecret
+		cfg.ClientID, cfg.ClientSecret = google.ClientID, Secret(google.ClientSecret)
 	}
 	if len(cfg.Scopes) == 0 {
 		cfg.Scopes = slices.Clone(DefaultScopes)
 	}
+	enabled := cfg.ServiceAccount
 	for _, change := range s.configure {
 		change(&cfg)
+	}
+	// Unless the environment or a configure function chose, credentials
+	// set in code turn the service account on, as a key in the
+	// environment does.
+	if !switched && cfg.ServiceAccount == enabled {
+		cfg.ServiceAccount = cfg.Credentials != ""
 	}
 
 	var creds *auth.Credentials
@@ -203,7 +242,15 @@ func (s *Sheets) defaults() (*services, error) {
 	case s.creds != nil:
 		auth = []option.ClientOption{option.WithAuthCredentials(s.creds)}
 	case !s.cfg.ServiceAccount && s.cfg.DeveloperKey != "":
-		auth = []option.ClientOption{option.WithAPIKey(s.cfg.DeveloperKey)}
+		auth = []option.ClientOption{option.WithAPIKey(string(s.cfg.DeveloperKey))}
+	case s.cfg.Subject != "":
+		// Only a service account key can act as the subject, so it must be
+		// the file GOOGLE_APPLICATION_CREDENTIALS names.
+		creds, err := delegatedCredentials(s.cfg)
+		if err != nil {
+			return nil, err
+		}
+		auth = []option.ClientOption{option.WithAuthCredentials(creds)}
 	default:
 		// Application Default Credentials: GOOGLE_APPLICATION_CREDENTIALS,
 		// gcloud's credentials, or the metadata server.
@@ -212,7 +259,7 @@ func (s *Sheets) defaults() (*services, error) {
 
 	made, err := s.make(auth)
 	if err != nil {
-		return nil, redact(err, s.cfg.DeveloperKey)
+		return nil, redact(err, string(s.cfg.DeveloperKey))
 	}
 	s.services = made
 
@@ -271,18 +318,44 @@ var keyTypes = map[string]credentials.CredType{
 // serviceCredentials reads and checks the key that cfg.Credentials holds or
 // names. Its errors never quote the key.
 func serviceCredentials(cfg Config, root string) (*auth.Credentials, error) {
-	key, err := readKey(cfg.Credentials, root)
+	key, err := readKey(string(cfg.Credentials), root)
 	if err != nil {
 		return nil, err
 	}
 
+	return credentialsFrom(key, cfg, "GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION")
+}
+
+// delegatedCredentials are the Application Default Credentials that act as
+// cfg.Subject: the service account key GOOGLE_APPLICATION_CREDENTIALS names.
+// The metadata server, gcloud's credentials and other kinds of files would
+// ignore the subject and act as themselves, so they are an error.
+func delegatedCredentials(cfg Config) (*auth.Credentials, error) {
+	path := os.Getenv("GOOGLE_APPLICATION_CREDENTIALS")
+	if path == "" {
+		return nil, errors.New("sheets: a Subject needs a service account key: set GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION, or GOOGLE_APPLICATION_CREDENTIALS to the key's path, since the metadata server and gcloud's credentials can't act as another user")
+	}
+	key, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("sheets: a Subject needs a service account key, but the file GOOGLE_APPLICATION_CREDENTIALS names can't be read: %w", err)
+	}
+
+	return credentialsFrom(key, cfg, "GOOGLE_APPLICATION_CREDENTIALS")
+}
+
+// credentialsFrom checks key, which the variable name holds or names, and
+// makes credentials of it. Its errors never quote the key.
+func credentialsFrom(key []byte, cfg Config, name string) (*auth.Credentials, error) {
 	var file struct {
 		Type        string `json:"type"`
 		ClientEmail string `json:"client_email"`
 		PrivateKey  string `json:"private_key"`
 	}
 	if err := json.Unmarshal(key, &file); err != nil {
-		return nil, errors.New("sheets: GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION isn't a JSON credentials file")
+		return nil, fmt.Errorf("sheets: %s isn't a JSON credentials file", name)
+	}
+	if cfg.Subject != "" && file.Type != string(credentials.ServiceAccount) {
+		return nil, fmt.Errorf("sheets: a Subject needs a service account key, but %s holds a %q, which can't act as another user", name, file.Type)
 	}
 	credType, ok := keyTypes[file.Type]
 	if !ok {

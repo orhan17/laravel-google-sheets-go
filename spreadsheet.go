@@ -13,11 +13,16 @@ import (
 // spreadsheetType is the MIME type of Google Sheets files in Drive.
 const spreadsheetType = "application/vnd.google-apps.spreadsheet"
 
+// spreadsheetsQuery is the Drive query of the spreadsheets that aren't in
+// the trash. Drive lists trashed files unless the query leaves them out.
+const spreadsheetsQuery = "mimeType = '" + spreadsheetType + "' and trashed = false"
+
 // SpreadsheetList returns the names of the spreadsheets the client may
-// open, by ID.
+// open, by ID, those in shared drives included. Spreadsheets in the trash
+// are left out.
 func (c *Client) SpreadsheetList(ctx context.Context) (map[string]string, error) {
 	list := map[string]string{}
-	err := c.files(ctx, "mimeType = '"+spreadsheetType+"'", func(file *drive.File) bool {
+	err := c.files(ctx, spreadsheetsQuery, func(file *drive.File) bool {
 		list[file.Id] = file.Name
 
 		return true
@@ -30,10 +35,11 @@ func (c *Client) SpreadsheetList(ctx context.Context) (map[string]string, error)
 }
 
 // SpreadsheetByTitle selects the spreadsheet with title, found through
-// Drive. When several have it, it selects the first Drive lists.
+// Drive, in shared drives too. Spreadsheets in the trash are left out. When
+// several have the title, it selects the first Drive lists.
 func (c *Client) SpreadsheetByTitle(ctx context.Context, title string) (*Client, error) {
 	var id string
-	err := c.files(ctx, "mimeType = '"+spreadsheetType+"' and name = '"+escapeQuery(title)+"'", func(file *drive.File) bool {
+	err := c.files(ctx, spreadsheetsQuery+" and name = '"+escapeQuery(title)+"'", func(file *drive.File) bool {
 		id = file.Id
 
 		return false
@@ -61,7 +67,9 @@ func (c *Client) files(ctx context.Context, query string, each func(file *drive.
 		return err
 	}
 
-	err = made.drive.Files.List().Q(query).Fields("nextPageToken", "files(id, name)").Pages(ctx, func(list *drive.FileList) error {
+	call := made.drive.Files.List().Q(query).Fields("nextPageToken", "files(id, name)").
+		SupportsAllDrives(true).IncludeItemsFromAllDrives(true)
+	err = call.Pages(ctx, func(list *drive.FileList) error {
 		for _, file := range list.Files {
 			if file != nil && !each(file) {
 				return errStop{}

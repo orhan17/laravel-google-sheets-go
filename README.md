@@ -9,7 +9,7 @@ A port of [revolution/laravel-google-sheets](https://github.com/invokable/larave
 - Update, append (also from maps matched to the header), clear, and batch updates of values
 - Add, rename and delete sheets, and any other spreadsheet request in one batch
 - `sheetstest`, an in-memory fake of Sheets, Drive and the token endpoint for your application's tests
-- Credentials and tokens never appear in errors or in printed configuration
+- Credentials and tokens never appear in errors, and the configuration's secrets are redacted when printed, logged or encoded as JSON
 
 > **Status:** early release (`v0.x`). The API may change before `v1.0.0`; breaking changes will be listed in the release notes.
 
@@ -38,6 +38,14 @@ GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION=storage/app/google-service-account.json
 ```
 
 The application refuses to start when the key can't be read or isn't a service account key (or an `authorized_user` file from gcloud), and the error never quotes the key.
+
+A key loaded in code, such as from a secret manager, works the same way: setting `Credentials` in a function passed to `sheets.New` turns the service account on, unless `GOOGLE_SERVICE_ENABLED` or the function sets `ServiceAccount` itself.
+
+```go
+sheets.New(func(cfg *sheets.Config) {
+	cfg.Credentials = sheets.Secret(keyFromSecretManager)
+})
+```
 
 ### Application Default Credentials
 
@@ -85,7 +93,17 @@ func (u User) SheetsToken() social.Token {
 }
 ```
 
-`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, which social login reads, are also what the package refreshes expired tokens with.
+`GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`, which social login reads, are also what the package refreshes expired tokens with. Without them, a token that has a refresh token and has expired is an error that asks for them, rather than a stale token sent to Google. A token with a refresh token but no `ExpiresAt` can't be known to be fresh, so it is refreshed on first use; store it again afterwards, as below, so the next request doesn't refresh it too. A refresh gives up after 10 seconds, whatever the request's deadline, since the clients chained from one token share it.
+
+Tokens stored by the Laravel package (Google's PHP client) hold `created` and `expires_in` instead of an expiry time. Convert them with:
+
+```go
+token := social.Token{
+	Access:    php.AccessToken,
+	Refresh:   php.RefreshToken,
+	ExpiresAt: time.Unix(php.Created+php.ExpiresIn, 0),
+}
+```
 
 ## Usage
 
@@ -112,7 +130,9 @@ header, err := customers.First(r)
 cells, err := customers.Range("A1:B2").All(r)
 ```
 
-A range without a sheet, such as `A1:B2`, is in the selected sheet. A range with one, such as `Orders!A1`, replaces it.
+A range without a sheet, such as `A1:B2`, is in the selected sheet. A range with one, such as `Orders!A1`, replaces it. `Sheet` takes a title as it is and always quotes it, so a title that starts with an apostrophe works, and a title can never carry a range of its own: A1 text goes to `Range`.
+
+`First` reads only the first row of the selection, such as `'Customers'!1:1` for a whole sheet or `A3:C3` for `A3:C`, and `AppendRecords` reads the header row the same way, so neither downloads a large sheet. A range it can't narrow, such as a named range, is read whole.
 
 ### Records
 
@@ -127,6 +147,8 @@ records.Pluck("mail")                // []any{"mail1", "mail2"}
 records.KeyBy("id")["2"].String("name") // "name2"
 records.Filter(func(r sheets.Record) bool { return r.String("mail") != "" })
 ```
+
+`Where`, `KeyBy`, `Record.String` and `AppendRecords` compare values as text, so `1` matches `"1"`. Numbers are written in full, so with `UnformattedValue`, which returns numbers as `float64`, the ID `1234567` is `"1234567"` rather than `"1.234567e+06"`.
 
 They encode to JSON as an array of objects, so a handler may return `web.JSON(records)`. To key rows you already have, call `sheets.Combine(header, rows)`.
 
@@ -188,6 +210,8 @@ book.DeleteSheet(r, "Archive")
 book.SpreadsheetProperties(r)                          // title, locale, time zone...
 book.Sheet("Orders").SheetProperties(r)                // sheet ID, grid size...
 ```
+
+Both search shared drives too, and leave out spreadsheets in the trash, so a trashed copy never wins over the live one.
 
 `BatchUpdate` sends any [spreadsheet requests](https://developers.google.com/sheets/api/reference/rest/v4/spreadsheets/request) in one atomic call, such as formatting:
 
@@ -255,9 +279,9 @@ func TestTheReportListsCustomers(t *testing.T) {
 
 - `Fail(status, message)` makes the next call fail as Google does, and `FailRefresh(description)` makes token refreshes fail as when a user revoked access.
 - Refreshed tokens are `fake-access-token-1`, `fake-access-token-2`, and so on, and each recorded `Request` has the `Token` it carried.
-- `AddFile` adds Drive files that aren't spreadsheets, and `PageSize` splits Drive listings into pages.
+- `AddFile` adds Drive files that aren't spreadsheets, `Trash` moves a spreadsheet or file to the trash, and `PageSize` splits Drive listings into pages.
 
-The fake models what the package uses: values, sheets, and Drive's `name` and `mimeType` filters. Other spreadsheet requests, such as formatting, are recorded and answered with an empty reply.
+The fake models what the package uses: values, sheets, and Drive's `name`, `mimeType` and `trashed` filters. As in Drive, a listing finds trashed files unless its query leaves them out. Other spreadsheet requests, such as formatting, are recorded and answered with an empty reply.
 
 The package's own tests run real Laravel Go applications against the fake, with `go test -race ./...`.
 
@@ -266,7 +290,7 @@ The package's own tests run real Laravel Go applications against the fake, with 
 | Variable | Default | Description |
 | --- | --- | --- |
 | `GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION` | | The service account key: a path relative to the application's root, or the JSON itself. An `authorized_user` file from gcloud works too |
-| `GOOGLE_SERVICE_ENABLED` | on when a key is set | Authenticate as the service account, with Application Default Credentials when no key is set |
+| `GOOGLE_SERVICE_ENABLED` | on when a key is set, here or in code | Authenticate as the service account, with Application Default Credentials when no key is set |
 | `GOOGLE_DEVELOPER_KEY` | | An API key for public spreadsheets, used while the service account is off |
 | `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | | The OAuth client that refreshes users' tokens, shared with social login |
 | `GOOGLE_SHEETS_SCOPES` | `spreadsheets`, `drive.metadata.readonly` | The scopes the service account asks for, separated by commas |
@@ -282,6 +306,10 @@ sheets.New(func(cfg *sheets.Config) {
 })
 ```
 
+`Subject` needs a service account key: the one in `GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION` or `Credentials`, or, with Application Default Credentials, the one `GOOGLE_APPLICATION_CREDENTIALS` names. The metadata server, gcloud's credentials and `authorized_user` files can't act as another user, so with them a `Subject` is an error (at startup for a key, on the first call for Application Default Credentials) instead of calls quietly made as the service account itself.
+
+`Credentials`, `DeveloperKey` and `ClientSecret` are `sheets.Secret`s: they print as `[redacted]` with `fmt`, in `slog` records, and in JSON, so the config can be logged. Use `string(cfg.DeveloperKey)` for the value.
+
 `Options` apply to both clients, and `SheetsOptions` and `DriveOptions` to one of them. An `option.WithHTTPClient` replaces the credentials of the default client, as it does in Google's libraries. Clients made with `WithToken` or `For` send their requests through their own HTTP client.
 
 ## Differences from the Laravel package
@@ -293,9 +321,10 @@ sheets.New(func(cfg *sheets.Config) {
 - **The service account turns itself on:** a key in `GOOGLE_SERVICE_ACCOUNT_JSON_LOCATION` turns it on unless `GOOGLE_SERVICE_ENABLED=false`, and a bad key stops the application at startup instead of failing on the first call. Without a key, Application Default Credentials are used, as in the Laravel package.
 - **Records:** `get()` and `collection()` become `All` and `Records` or `Combine`. Cells past the header are left out, where Laravel's `combine` throws on rows longer than the header.
 - **AppendRecords keeps falsy values:** the Laravel package writes `''` for `0`, `"0"` and `false` because it checks them with PHP's `empty`. Here only missing keys and `nil` become `""`.
-- **Ranges:** sheet titles are quoted in A1 notation, so titles with spaces, quotes, or that look like cells work. A range with no sheet selected is sent as it is, where the Laravel package sends `!A1`.
+- **Ranges:** sheet titles are always quoted in A1 notation, so titles with spaces, quotes, a leading apostrophe, or that look like cells work. A range with no sheet selected is sent as it is, where the Laravel package sends `!A1`.
+- **First and AppendRecords read one row:** the Laravel package downloads the whole range to read the header.
 - **Selections are checked:** a call without a spreadsheet, or without a sheet or range, returns `ErrNoSpreadsheet` or `ErrNoRange` before calling Google, and `DeleteSheet` of an unknown title returns `ErrSheetNotFound` instead of sending a null sheet ID.
-- **Drive:** `SpreadsheetList` follows every page, where the Laravel package returns the first 100 spreadsheets, and `SpreadsheetByTitle` asks Drive for the title instead of listing everything.
+- **Drive:** `SpreadsheetList` follows every page, where the Laravel package returns the first 100 spreadsheets, and `SpreadsheetByTitle` asks Drive for the title instead of listing everything. Both leave out trashed spreadsheets and include shared drives, which the Laravel package doesn't.
 - **Added:** `RenameSheet`, `BatchUpdate`, `BatchUpdateValues`, `ValueInputOption` and `InsertDataOption` as selections, `When` for `Conditionable`, `Subject` for domain-wide delegation, and `sheetstest`.
 - **Not ported:**
   - `Macroable`: write functions that take a `*sheets.Client` instead.

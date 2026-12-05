@@ -281,6 +281,33 @@ func TestDriveQueries(t *testing.T) {
 	equal(t, list("", ""), []any{"s1"})
 }
 
+func TestTrashedFilesAreListedUnlessTheQueryLeavesThemOut(t *testing.T) {
+	f := NewServer(t).AddSpreadsheet("s1", "Budget").AddSpreadsheet("s2", "Budget").
+		AddFile(File{ID: "d", Name: "Budget", MimeType: "application/vnd.google-apps.document"}).
+		AddFile(File{ID: "old", Name: "Budget", MimeType: "application/vnd.google-apps.document", Trashed: true}).
+		Trash("s1").Trash("d").Trash("missing")
+
+	list := func(q string) []any {
+		_, answer := call(t, f, "GET", "/drive/v3/files?q="+url.QueryEscape(q), "")
+		files := answer["files"].([]any)
+		ids := make([]any, len(files))
+		for i, file := range files {
+			ids[i] = file.(map[string]any)["id"]
+		}
+
+		return ids
+	}
+
+	equal(t, list("name = 'Budget'"), []any{"s1", "s2", "d", "old"})
+	equal(t, list("name = 'Budget' and trashed = false"), []any{"s2"})
+	equal(t, list("trashed = true"), []any{"s1", "d", "old"})
+
+	// The Sheets API still opens a trashed spreadsheet.
+	if status, _ := call(t, f, "GET", "/v4/spreadsheets/s1", ""); status != 200 {
+		t.Errorf("got %d", status)
+	}
+}
+
 func TestTheTokenEndpoint(t *testing.T) {
 	f := NewServer(t)
 

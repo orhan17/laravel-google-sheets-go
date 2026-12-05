@@ -76,7 +76,7 @@ func TestRangesCombineTheSheetAndTheRange(t *testing.T) {
 		{client, ""},
 		{client.Sheet("Sheet 1"), "'Sheet 1'"},
 		{client.Sheet("Bob's"), "'Bob''s'"},
-		{client.Sheet("'Quoted'"), "'Quoted'"},
+		{client.Sheet("'Quoted'"), "'''Quoted'''"},
 		{client.Sheet("Sheet 1").Range("A1:B2"), "'Sheet 1'!A1:B2"},
 		{client.Sheet("Sheet 1").Range("  "), "'Sheet 1'"},
 		{client.Sheet("Sheet 1").Range("Other!A1"), "Other!A1"},
