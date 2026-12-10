@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json/v2"
 	"encoding/pem"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -39,6 +40,13 @@ type User struct {
 	GoogleToken *crypt.Encrypted[social.Token] `json:"-" db:"google_token"`
 	CreatedAt   time.Time                      `json:"created_at"`
 	UpdatedAt   time.Time                      `json:"updated_at"`
+}
+
+// AuthIdentifier, AuthPassword and AuthRememberToken implement auth.Authenticatable.
+func (u User) AuthIdentifier() string { return strconv.FormatInt(u.ID, 10) }
+func (u User) AuthPassword() string   { return "" }
+func (u User) AuthRememberToken() string {
+	return ""
 }
 
 func (u User) SheetsToken() social.Token {
